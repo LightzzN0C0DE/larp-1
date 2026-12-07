@@ -95,7 +95,7 @@ jobs:
           $baseCommit = git rev-parse "$base^{commit}"
           @(
             "LARP $tag - ${{ steps.meta.outputs.label }} [Plus] (UPDATE)",
-            "Branch: plus",
+            "Branch: $(if ($base -match '-amd') { 'plus-amd' } else { 'plus' })",
             "Commit: $commit",
             "Base: $base ($baseCommit)",
             "Shader Cache Impact vs ${base}: ${{ steps.meta.outputs.impact }}",
