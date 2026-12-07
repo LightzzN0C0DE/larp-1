@@ -1,0 +1,164 @@
+# LARP Plus releases: an official larp release plus the fixes listed in the
+# release notes, built here from this public source by GitHub Actions.
+#
+# Tag format:  <official tag>-plus.<n>   e.g. v1.2.3-plus.1, v1.2.3-amd.2-plus.1
+# The tag must sit on a commit that descends from the official tag it names.
+#
+# Output (UPDATE only, applied over an official FULL install):
+#   larp-<tag>-windows[-amd]-UPDATE.zip  ->  Larp/bin/larp.exe + Larp/BUILD.txt
+#   SHA256SUMS.txt, build provenance attestation.
+# Nothing else from the official package is redistributed (no shader-replace,
+# no DLLs): the player keeps those from the official FULL install.
+name: Plus release
+
+on:
+  push:
+    tags: ['v*-plus.*']
+    # Every push to a Plus branch builds a test artifact (no release).
+    branches: [plus, plus-amd]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch official tags
+        shell: pwsh
+        run: git fetch --force --tags https://github.com/larpcity/larp.git
+
+      - name: Work out tag, base and variant
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $base = $tag -replace '-plus\.\d+$', ''
+            $dry = 'false'
+          } else {
+            # Branch build: the newest official tag under HEAD is the base.
+            $base = git describe --tags --abbrev=0 --match 'v*' --exclude '*-plus.*' HEAD
+            $tag = "$base-plus.test-$((git rev-parse --short HEAD).Trim())"
+            $dry = 'true'
+          }
+          git rev-parse --verify "refs/tags/$base^{commit}" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "official base tag $base not found" }
+          git merge-base --is-ancestor "$base" HEAD
+          if ($LASTEXITCODE -ne 0) { throw "HEAD does not descend from $base" }
+          $amd = $base -match '-amd'
+          $variant = if ($amd) { 'windows-amd' } else { 'windows' }
+          $label = if ($amd) { 'Windows (AMD Radeon)' } else { 'Windows (NVIDIA)' }
+          # Shader translator or shader sources changed -> the cache is rebuilt.
+          git diff --quiet "$base" HEAD -- crates/larp-shader shaders
+          $impact = if ($LASTEXITCODE -eq 0) { 'NONE' } else { 'FULL' }
+          $global:LASTEXITCODE = 0
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "base=$base" >> $env:GITHUB_OUTPUT
+          "variant=$variant" >> $env:GITHUB_OUTPUT
+          "label=$label" >> $env:GITHUB_OUTPUT
+          "impact=$impact" >> $env:GITHUB_OUTPUT
+          "dry=$dry" >> $env:GITHUB_OUTPUT
+
+      - name: Install toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build
+        run: cargo build --release --locked -p larp
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $base = '${{ steps.meta.outputs.base }}'
+          $name = "larp-$tag-${{ steps.meta.outputs.variant }}-UPDATE.zip"
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force "$stage/Larp/bin" | Out-Null
+          Copy-Item target/release/larp.exe "$stage/Larp/bin/larp.exe"
+          $exeSha = (Get-FileHash "$stage/Larp/bin/larp.exe" -Algorithm SHA256).Hash
+          $commit = git rev-parse HEAD
+          $baseCommit = git rev-parse "$base^{commit}"
+          @(
+            "LARP $tag - ${{ steps.meta.outputs.label }} [Plus] (UPDATE)",
+            "Branch: plus",
+            "Commit: $commit",
+            "Base: $base ($baseCommit)",
+            "Shader Cache Impact vs ${base}: ${{ steps.meta.outputs.impact }}",
+            "larp.exe SHA-256: $exeSha",
+            "Built UTC: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))",
+            "Source: https://github.com/$env:GITHUB_REPOSITORY/tree/$commit"
+          ) | Set-Content -Encoding utf8 "$stage/Larp/BUILD.txt"
+          @(
+            "LARP Plus UPDATE $tag",
+            "Apply over an official LARP $base FULL install (the launcher does this).",
+            "Contains only Larp/bin/larp.exe and Larp/BUILD.txt."
+          ) | Set-Content -Encoding utf8 "$stage/INSTALL-UPDATE.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath $name -Force
+          $zipSha = (Get-FileHash $name -Algorithm SHA256).Hash
+          "$zipSha  $name" | Set-Content -Encoding ascii SHA256SUMS.txt
+          $sizeMb = '{0:N2}' -f ((Get-Item $name).Length / 1MB)
+          $log = git log --no-merges --format='- %h %s' "$base..HEAD"
+          if (-not $log) { $log = '- (no commits on top of the official release)' }
+          @(
+            "LARP Plus build: official **$base** plus the commits below, built by GitHub Actions from this repository.",
+            "",
+            "> **Shader Cache Impact vs ``$base``: ${{ steps.meta.outputs.impact }}.**",
+            "",
+            "Install: the LARP Launcher Plus applies it over an official ``$base`` FULL install. Manual: extract over the ``Larp`` folder.",
+            "",
+            "## Changes on top of $base",
+            ($log -join "`n"),
+            "",
+            "## Files",
+            "| File | Size | SHA-256 |",
+            "|---|---|---|",
+            "| ``$name`` | $sizeMb MB | ``$zipSha`` |",
+            "",
+            "``larp.exe`` SHA-256: ``$exeSha``. Build provenance is attested (``gh attestation verify``)."
+          ) | Set-Content -Encoding utf8 notes.md
+          "zip=$name" >> $env:GITHUB_OUTPUT
+
+      - name: Attest build provenance
+        if: steps.meta.outputs.dry == 'false'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ steps.pkg.outputs.zip }}
+            target/release/larp.exe
+
+      - name: Upload dry-run artifact
+        if: steps.meta.outputs.dry == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-plus-test-${{ steps.meta.outputs.tag }}
+          path: |
+            ${{ steps.pkg.outputs.zip }}
+            SHA256SUMS.txt
+            notes.md
+          retention-days: 14
+
+      - name: Publish release
+        if: steps.meta.outputs.dry == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create '${{ steps.meta.outputs.tag }}'
+          '${{ steps.pkg.outputs.zip }}' SHA256SUMS.txt
+          --title 'LARP Plus ${{ steps.meta.outputs.tag }}'
+          --notes-file notes.md
